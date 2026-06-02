@@ -353,7 +353,6 @@ def build():
         f.seek(fs_start)
         with open(fs_img, "rb") as ef:
             shutil.copyfileobj(ef, f)
-    os.remove(fs_img)
     for s in [".boot.S",".target.S",".stage2.S"]:
         p = os.path.join(DIR, s)
         if os.path.exists(p): os.remove(p)
@@ -366,31 +365,87 @@ def build():
     with open(boot_bin, "wb") as f: f.write(boot)
     s2_iso = os.path.join(DIR, "stage2.bin")
     with open(s2_iso, "wb") as f: f.write(stage2)
+    iso_path = os.path.join(DIR, "bos.iso")
     subprocess.run(["xorriso","-as","mkisofs",
         "-b","stage2.bin","-no-emul-boot","-boot-load-size","3",
-        "-isohybrid-mbr", boot_bin,
-        "-o", os.path.join(DIR, "bos.iso"),
-        s2_iso, kernel_file],
+        "-o", iso_path, s2_iso, kernel_file],
         check=True, capture_output=True)
+    # Locate and preserve boot catalog, boot image, and kernel data
+    with open(iso_path, "rb") as f:
+        iso_data = f.read()
+    saves = {}
+    for off in range(17 * 2048, min(len(iso_data), 100 * 2048), 2048):
+        v = iso_data[off:off+32]
+        if v[0] == 1 and v[30:32] == b'\x55\xaa':
+            saves["bc"] = (off, iso_data[off:off+2048])
+        if iso_data[off:off+4] == b'\x31\xc0\x8e\xd8':
+            saves["bi"] = (off, iso_data[off:off+2048])
+    with open(kernel_file, "rb") as kf:
+        kd = kf.read()
+    for off in range(17 * 2048, min(len(iso_data), 100 * 2048), 2048):
+        if iso_data[off:off+8] == kd[:8]:
+            saves["kern"] = (off, kd)
+            break
+    if len(saves) < 3:
+        print("WARNING: could not locate all ISO structures", list(saves.keys()))
     # Pad ISO to img_size (sparse)
-    subprocess.run(["truncate","-s",str(img_size), os.path.join(DIR, "bos.iso")], check=True)
+    with open(iso_path, "ab") as f:
+        f.truncate(img_size)
+    # Inject ext4 at offset 56320 (LBA 110 * 512) so kernel can mount it
+    print("Injecting ext4 into bos.iso...")
+    with open(iso_path, "r+b") as f:
+        f.seek(fs_start)
+        with open(fs_img, "rb") as ef:
+            shutil.copyfileobj(ef, f)
+    # Restore preserved boot structures (overwritten by ext4 injection)
+    for name, (off, saved) in saves.items():
+        with open(iso_path, "r+b") as f:
+            f.seek(off)
+            f.write(saved)
     # Also build retrob.iso if retrob kernel exists
-    retrob_img = os.path.join(DIR, "retrob.img")
-    if os.path.exists(retrob_img):
+    retrob_img_path = os.path.join(DIR, "retrob.img")
+    if os.path.exists(retrob_img_path):
         print("Creating retrob.iso...")
-        retrob_kernel = os.path.join(DIR, "retrob_kernel.bin")
-        with open(retrob_kernel, "wb") as f:
-            with open(retrob_img, "rb") as r:
-                r.seek(512); f.write(r.read(54272))
+        retrob_kernel_file = os.path.join(DIR, "retrob_kernel.bin")
+        with open(retrob_img_path, "rb") as r:
+            r.seek(512)
+            retrob_kernel = r.read(54272)
+        with open(retrob_kernel_file, "wb") as f:
+            f.write(retrob_kernel)
+        retrob_iso = os.path.join(DIR, "retrob.iso")
         subprocess.run(["xorriso","-as","mkisofs",
             "-b","stage2.bin","-no-emul-boot","-boot-load-size","3",
-            "-isohybrid-mbr", boot_bin,
-            "-o", os.path.join(DIR, "retrob.iso"),
-            s2_iso, retrob_kernel],
+            "-o", retrob_iso, s2_iso, retrob_kernel_file],
             check=True, capture_output=True)
-        os.remove(retrob_kernel)
-        subprocess.run(["truncate","-s",str(img_size), os.path.join(DIR, "retrob.iso")], check=True)
+        os.remove(retrob_kernel_file)
+        # Preserve and inject ext4 for retrob.iso too
+        with open(retrob_iso, "rb") as f:
+            iso_data = f.read()
+        rsaves = {}
+        for off in range(17 * 2048, min(len(iso_data), 100 * 2048), 2048):
+            v = iso_data[off:off+32]
+            if v[0] == 1 and v[30:32] == b'\x55\xaa':
+                rsaves["bc"] = (off, iso_data[off:off+2048])
+            if iso_data[off:off+4] == b'\x31\xc0\x8e\xd8':
+                rsaves["bi"] = (off, iso_data[off:off+2048])
+        for off in range(17 * 2048, min(len(iso_data), 100 * 2048), 2048):
+            if iso_data[off:off+8] == retrob_kernel[:8]:
+                rsaves["kern"] = (off, retrob_kernel)
+                break
+        with open(retrob_iso, "ab") as f:
+            f.truncate(img_size)
+        print("Injecting ext4 into retrob.iso...")
+        with open(retrob_iso, "r+b") as f:
+            f.seek(fs_start)
+            with open(fs_img, "rb") as ef:
+                shutil.copyfileobj(ef, f)
+        for name, (off, saved) in rsaves.items():
+            with open(retrob_iso, "r+b") as f:
+                f.seek(off)
+                f.write(saved)
+    os.remove(fs_img)
     os.remove(s2_iso)
+    os.remove(boot_bin)
     print(f"Done! stage2={sz}sect kernel_lba={kl} kernel={ks}sect")
     print("qemu-system-x86_64 -cdrom bos.iso")
 
