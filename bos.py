@@ -106,21 +106,35 @@ STAGE2_ASM = """\
 .globl _start
 _start:
     xor ax,ax; mov ds,ax; mov es,ax; mov ss,ax; mov sp,0x7C00
+    mov bx,cs; cmp bh,0x06; je .reloc_done
+    mov si,0x7C00; mov di,0x6000; mov cx,(.end - _start + 1) >> 1; cld; rep movsw
+    ljmp 0:(.reloc_done - _start + 0x6000)
+.reloc_done:
+    cmp dl,0xE0; jae .cdboot
     mov si,offset target_boot_blob; mov di,0x5000; mov cx,256; cld; rep movsw
     mov si,offset msg_s2; call print16
     mov ax,ds:[0x7DF4]; mov [kofs],ax
     mov ax,ds:[0x7DF6]; mov [ssz],ax
     mov ax,ds:[0x7DF8]; mov [ksz],ax
     mov si,offset msg_menu; call print16
-menu_loop:
-    xor ax,ax; int 0x16
-    cmp al,'b'; je boot_kernel
-    cmp al,'B'; je boot_kernel
-    cmp al,0x0D; je boot_kernel
-    cmp al,'i'; je do_install
-    cmp al,'I'; je do_install
-    cmp al,27; je boot_kernel
     jmp menu_loop
+.cdboot:
+    mov [cd_dl],dl
+    mov si,offset msg_s2; call print16
+    mov si,offset msg_cd; call print16
+    mov dl,[cd_dl]
+    mov dword ptr [kdap_lba],35; mov dword ptr [kdap_lba+4],0
+    mov word ptr [kdap_sectors],1
+    mov word ptr [kdap+4],0; mov word ptr [kdap+6],0x07E0
+    mov cx,27
+    mov dl,[cd_dl]
+.cd_loop:
+    mov ah,0x42; int 0x13; jc kerr
+    add word ptr [kdap+6],0x80
+    inc dword ptr [kdap_lba]
+    loop .cd_loop
+    jmp kernel_cont
+menu_loop:
 boot_kernel:
     mov si,offset msg_load; call print16
     mov dl,ds:[0x7DFA]
@@ -128,6 +142,7 @@ boot_kernel:
     mov ax,[ksz]; mov [kdap_sectors],ax
     mov ax,[kofs]; mov [kdap_lba],ax; mov word ptr [kdap_lba+2],0
     mov ah,0x42; int 0x13; jc kerr
+kernel_cont:
     call enable_a20
     mov ax,0x0013; int 0x10
     cli; lgdt [gdt_desc]; mov eax,cr0; or al,1; mov cr0,eax; jmp 0x08:offset pmode32
@@ -231,6 +246,9 @@ kofs:  .word 0
 ssz:   .word 0
 ksz:   .word 0
 target_dl:.byte 0
+msg_cd: .asciz "CD boot\r\n"
+cd_dl:  .byte 0
+.end:
 """
 
 def assemble_asm(src, entry, org):
@@ -260,7 +278,7 @@ def patch_dap(data, segment_hi):
     return -1
 
 def build():
-    img_size = 1024 * 1024 * 1024
+    img_size = 2048 * 1024 * 1024
     kernel_file = os.path.join(DIR, "kernel.bin")
     if not os.path.exists(kernel_file):
         src = os.path.join(DIR, "..", "boswebb", "bos_big.iso")
@@ -339,8 +357,42 @@ def build():
     for s in [".boot.S",".target.S",".stage2.S"]:
         p = os.path.join(DIR, s)
         if os.path.exists(p): os.remove(p)
+    # Also create bootable ISO
+    print("Creating bos.iso...")
+    for fx in [".boot.S",".target.S",".stage2.S"]:
+        p = os.path.join(DIR, fx)
+        if os.path.exists(p): os.remove(p)
+    boot_bin = os.path.join(DIR, "boot.bin")
+    with open(boot_bin, "wb") as f: f.write(boot)
+    s2_iso = os.path.join(DIR, "stage2.bin")
+    with open(s2_iso, "wb") as f: f.write(stage2)
+    subprocess.run(["xorriso","-as","mkisofs",
+        "-b","stage2.bin","-no-emul-boot","-boot-load-size","3",
+        "-isohybrid-mbr", boot_bin,
+        "-o", os.path.join(DIR, "bos.iso"),
+        s2_iso, kernel_file],
+        check=True, capture_output=True)
+    # Pad ISO to img_size (sparse)
+    subprocess.run(["truncate","-s",str(img_size), os.path.join(DIR, "bos.iso")], check=True)
+    # Also build retrob.iso if retrob kernel exists
+    retrob_img = os.path.join(DIR, "retrob.img")
+    if os.path.exists(retrob_img):
+        print("Creating retrob.iso...")
+        retrob_kernel = os.path.join(DIR, "retrob_kernel.bin")
+        with open(retrob_kernel, "wb") as f:
+            with open(retrob_img, "rb") as r:
+                r.seek(512); f.write(r.read(54272))
+        subprocess.run(["xorriso","-as","mkisofs",
+            "-b","stage2.bin","-no-emul-boot","-boot-load-size","3",
+            "-isohybrid-mbr", boot_bin,
+            "-o", os.path.join(DIR, "retrob.iso"),
+            s2_iso, retrob_kernel],
+            check=True, capture_output=True)
+        os.remove(retrob_kernel)
+        subprocess.run(["truncate","-s",str(img_size), os.path.join(DIR, "retrob.iso")], check=True)
+    os.remove(s2_iso)
     print(f"Done! stage2={sz}sect kernel_lba={kl} kernel={ks}sect")
-    print("qemu-system-x86_64 -drive format=raw,file=bos.img")
+    print("qemu-system-x86_64 -cdrom bos.iso")
 
 def serve():
     wd = os.path.join(DIR, "..", "boswebb")
